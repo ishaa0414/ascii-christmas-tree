@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel Christmas Tree</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #04060f;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 22px;
+    overflow: hidden;
+    font-family: "Courier New", Courier, monospace;
+  }
+  canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+    display: block;
+    box-shadow: 0 0 0 4px #1b2452, 0 0 0 8px #0a0f2b;
+    cursor: pointer;
+  }
+  /* Pixel-styled button: notched corners + chunky bevel */
+  #replay {
+    font: 700 14px/1 "Courier New", Courier, monospace;
+    letter-spacing: 3px; text-transform: uppercase;
+    color: #fff; background: #c2272d;
+    border: 0; padding: 13px 22px; cursor: pointer;
+    box-shadow: inset -4px -4px 0 #7d1519, inset 4px 4px 0 #ea5a60;
+    clip-path: polygon(0 4px, 4px 4px, 4px 0, calc(100% - 4px) 0, calc(100% - 4px) 4px, 100% 4px,
+                       100% calc(100% - 4px), calc(100% - 4px) calc(100% - 4px), calc(100% - 4px) 100%,
+                       4px 100%, 4px calc(100% - 4px), 0 calc(100% - 4px));
+  }
+  #replay:hover { background: #d93a40; }
+  #replay:active { box-shadow: inset 4px 4px 0 #7d1519, inset -4px -4px 0 #ea5a60; padding-top: 15px; padding-bottom: 11px; }
+  #replay:focus-visible { outline: 3px dashed #f5c431; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Pixel art Christmas tree decorating itself"></canvas>
+<button id="replay" type="button">Replay</button>
+
+<script>
+"use strict";
+
+/* =====================================================================
+   TWEAKABLE CONSTANTS
+   ===================================================================== */
+const W = 96, H = 128;            // internal resolution (pixels)
+const CX = 48;                    // tree centre column
+const TREE_SEED = 20241225;       // fixed seed -> same tree every load
+const TREE_TOP = 10, TREE_BOTTOM = 116;
+const TIER_COUNT = 10;            // overlapping branch tiers
+
+const ORNAMENT_COUNT = 36;        // 30-40 recommended
+const FLAKE_COUNT = 50;           // 40-60 recommended (keep it light!)
+
+const PALETTE = {
+  skyTop: '#060b22', skyMid: '#0f1a48', skyBottom: '#2b1c52',
+  dark: '#0a2a19', mid: '#1d6a33', lime: '#9fd93a',
+  snow: '#f6f9ff', snowShade: '#aebcd6',
+  trunk: '#5b3a22', trunkDark: '#3a2415',
+  groundTop: '#f6f9ff', ground2: '#dbe6f6', ground3: '#b4c4e0', ground4: '#8a9dc4',
+  flakeWhite: '#ffffff', flakePale: '#cfe3ff',
+  sparkle: '#fff6c8', highlight: '#ffffff', highlightPale: '#c9d6f2',
+};
+const ORNAMENT_COLORS = [
+  { base: '#d8262c', dark: '#8c1418' },   // red
+  { base: '#2a56d6', dark: '#16307e' },   // royal blue
+  { base: '#f5c431', dark: '#b27d12' },   // golden yellow
+];
+
+// Phase timings in ms (each phase starts when the previous one ends)
+const TIMING = {
+  introDelay: 300,
+  grow: 2200,        // phase 1: tiers grow upward
+  snow: 2600,        // phase 2: snow settles
+  ornaments: 2800,   // phase 3: ornaments pop in   (total ~ 8s incl. delay)
+  tierPop: 480,      // length of a single tier bounce
+  snowFall: 650,     // fall time of one snow pixel
+  ornPop: 480,       // ornament pop length
+  sparkle: 520,      // sparkle length
+};
+
+const SNOWFALL = {
+  vySmall: [4, 8], vyBig: [9, 14],    // px / second (internal pixels)
+  bigChance: 0.25,
+  drift: [1.0, 3.5],                  // side-to-side amplitude in px
+  driftFreq: [0.25, 0.7],             // Hz
+};
+
+/* =====================================================================
+   HELPERS
+   ===================================================================== */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function easeOutBack(x) { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); }
+function easeInOutQuad(x) { return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2; }
+function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [n >> 16, n >> 8 & 255, n & 255]; }
+function mix(h1, h2, t) {
+  const a = hexToRgb(h1), b = hexToRgb(h2);
+  return 'rgb(' + a.map((v, i) => Math.round(lerp(v, b[i], t))).join(',') + ')';
+}
+
+/* =====================================================================
+   CANVAS SETUP + INTEGER SCALING
+   ===================================================================== */
+const canvas = document.getElementById('c');
+canvas.width = W; canvas.height = H;
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+function resize() {
+  const s = Math.max(1, Math.floor(Math.min((innerWidth * 0.94) / W, (innerHeight - 110) / H)));
+  canvas.style.width = W * s + 'px';
+  canvas.style.height = H * s + 'px';
+}
+addEventListener('resize', resize);
+resize();
+
+function makeLayer() {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'); x.imageSmoothingEnabled = false; return { c, x };
+}
+
+/* =====================================================================
+   BACKGROUND: night gradient (banded to stay pixel-y), stars, snow ground
+   ===================================================================== */
+const bg = makeLayer();
+(function () {
+  for (let y = 0; y < H; y++) {
+    let t = Math.floor(y / H * 22) / 22;                       // quantised bands
+    bg.x.fillStyle = t < 0.55 ? mix(PALETTE.skyTop, PALETTE.skyMid, t / 0.55)
+                              : mix(PALETTE.skyMid, PALETTE.skyBottom, (t - 0.55) / 0.45);
+    bg.x.fillRect(0, y, W, 1);
+  }
+})();
+const starRng = mulberry32(777);
+const stars = Array.from({ length: 30 }, () => ({
+  x: Math.floor(starRng() * W), y: Math.floor(starRng() * 80),
+  ph: starRng() * 6.28, f: 0.3 + starRng() * 0.6,
+}));
+
+const GROUND_Y = 119;
+const ground = makeLayer();
+(function () {
+  const r = mulberry32(99);
+  const cols = [PALETTE.groundTop, PALETTE.ground2, PALETTE.ground3, PALETTE.ground4];
+  for (let x = 0; x < W; x++) {
+    const top = GROUND_Y + Math.round(Math.sin(x * 0.27) * 0.9 + (r() - 0.5) * 1.2);
+    for (let y = top; y < H; y++) {
+      const k = Math.min(3, Math.floor((y - top) / 2.2));
+      ground.x.fillStyle = cols[k];
+      ground.x.fillRect(x, y, 1, 1);
+    }
+  }
+})();
+
+/* =====================================================================
+   PROCEDURAL TREE (seeded). Builds a per-pixel grid, then splits it into
+   per-tier sprites + a list of snow pixels.
+   ===================================================================== */
+const COLORS = [PALETTE.dark, PALETTE.mid, PALETTE.lime];   // colour index 0/1/2
+const own = new Int8Array(W * H).fill(-1);       // owning tier (topmost wins), -1 = empty
+const rowOf = new Int16Array(W * H), tierHOf = new Int16Array(W * H);
+const dxOf = new Int8Array(W * H), hwOf = new Uint8Array(W * H);
+const edgeD = new Int8Array(W * H), spikeOf = new Uint8Array(W * H);
+const colorGrid = new Uint8Array(W * H);
+const snowGrid = new Uint8Array(W * H);          // 0 none, 1 white, 2 shaded underside
+const tierMeta = [];
+
+(function buildTree() {
+  const rng = mulberry32(TREE_SEED);
+  const tierPix = [];
+  for (let i = 0; i < TIER_COUNT; i++) {
+    const yt = TREE_TOP + Math.round(i * 9.2), h = 14 + i;
+    const hwMax = 5 + i * 2.9 + (i > 0 ? 1 : 0);
+    const pix = [];
+    let jl = 0, jr = 0, lastL = 0, lastR = 0;
+    for (let r = 0; r < h; r++) {
+      const fr = r / (h - 1);
+      const top = i === 0 ? 0 : hwMax * 0.42;
+      const hw = top + (hwMax - top) * Math.pow(fr, i === 0 ? 1.05 : 0.8);
+      jl = clamp(Math.round(jl * 0.4 + (rng() - 0.5) * 2.6), -2, 2);
+      jr = clamp(Math.round(jr * 0.4 + (rng() - 0.5) * 2.6), -2, 2);
+      let hwL = Math.max(0, Math.round(hw + jl)), hwR = Math.max(0, Math.round(hw + jr));
+      if (i === 0 && r < 2) hwL = hwR = 0;                         // pointed tip
+      const y = yt + r;
+      for (let x = -hwL; x <= hwR; x++) {
+        pix.push({ x: CX + x, y, r, dx: x, hw: x < 0 ? hwL : hwR, d: x < 0 ? hwL + x : hwR - x, spike: 0 });
+      }
+      // needle-like spikes sticking out horizontally
+      if (r > 1) for (const side of [-1, 1]) {
+        const p = (r % 2 === (i + (side > 0 ? 1 : 0)) % 2) ? 0.65 : 0.2;
+        if (rng() < p) {
+          const len = 1 + Math.floor(rng() * (i === 0 ? 2 : 3));
+          for (let k = 1; k <= len; k++) {
+            const ex = side < 0 ? -hwL - k : hwR + k;
+            pix.push({ x: CX + ex, y, r, dx: ex, hw: side < 0 ? hwL : hwR, d: 0, spike: 1 });
+          }
+        }
+      }
+      lastL = hwL; lastR = hwR;
+    }
+    const yb = yt + h - 1;
+    // drooping bough tips + ragged underside
+    for (const side of [-1, 1]) {
+      const len = 1 + Math.floor(rng() * 3);
+      for (let k = 1; k <= len; k++) {
+        const ex = side * ((side < 0 ? lastL : lastR) - Math.floor(rng() * 2));
+        pix.push({ x: CX + ex, y: yb + k, r: h - 1, dx: ex, hw: side < 0 ? lastL : lastR, d: 0, spike: 1 });
+      }
+    }
+    if (i > 0) for (let x = -lastL; x <= lastR; x++) if (rng() < 0.28)
+      pix.push({ x: CX + x, y: yb + 1, r: h - 1, dx: x, hw: x < 0 ? lastL : lastR, d: 2, spike: 0 });
+    tierPix.push(pix); tierMeta.push({ yt, h, hwMax });
+  }
+
+  // Painter's order: lower tiers first, upper tiers overwrite (tier 0 wins).
+  for (let i = TIER_COUNT - 1; i >= 0; i--) for (const p of tierPix[i]) {
+    if (p.x < 0 || p.x >= W || p.y < 0 || p.y >= H) continue;
+    const k = p.y * W + p.x;
+    own[k] = i; rowOf[k] = p.r; tierHOf[k] = tierMeta[i].h; dxOf[k] = p.dx;
+    hwOf[k] = p.hw; edgeD[k] = p.d; spikeOf[k] = p.spike;
+  }
+
+  // Colour pass: dark = shadows / inner tree, mid = foliage, lime = edge highlights
+  for (let k = 0; k < W * H; k++) {
+    if (own[k] < 0) continue;
+    const d = edgeD[k], dx = dxOf[k], side = dx < 0 ? -1 : 1, r = rowOf[k], h = tierHOf[k];
+    const a = rng(), b = rng(), c2 = rng();
+    let c = 1;
+    if (spikeOf[k]) c = a < 0.6 ? 2 : 1;
+    else {
+      if (d <= 1) c = a < 0.65 ? 2 : 1;
+      else if (d <= 3) c = a < (side < 0 ? 0.28 : 0.14) ? 2 : (a > 0.85 ? 0 : 1);
+      else c = a < 0.18 ? 0 : (a < 0.22 ? 2 : 1);
+      if (r >= h - 3 && d > 1) c = b < 0.75 ? 0 : 1;               // shadow under each tier's lip
+      if (Math.abs(dx) < hwOf[k] * 0.3 && r > 2 && b < 0.55) c = 0; // dark inner tree
+      if (side > 0 && d > 2 && c2 < 0.16) c = 0;                    // right side a bit darker
+      const up = k >= W ? own[k - W] : -1;
+      if (up >= 0 && up !== own[k] && d > 1 && c2 < 0.7) c = 0;     // tucked under upper tier
+    }
+    colorGrid[k] = c;
+  }
+
+  // Snow: rests on exposed tops of branches, 2-3px thick, underside shaded
+  const srng = mulberry32(TREE_SEED ^ 0x5eed);
+  for (let x = 0; x < W; x++) for (let y = 0; y < H; y++) {
+    const k = y * W + x;
+    if (own[k] < 0 || (y > 0 && own[k - W] >= 0)) continue;        // only the exposed top pixel of a run
+    const depth = spikeOf[k] ? 1 : 2 + (srng() < 0.4 ? 1 : 0);
+    let last = -1;
+    for (let j = 0; j < depth; j++) {
+      const kk = (y + j) * W + x;
+      if (y + j >= H || own[kk] < 0) break;
+      snowGrid[kk] = 1; last = kk;
+    }
+    if (last >= 0 && depth >= 2 && last !== k) snowGrid[last] = 2;
+  }
+})();
+
+/* ---- sprites: each tier is its own small canvas so it can "pop" independently ---- */
+function makeSprite(test, colorAt) {
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (test(y * W + x)) {
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+  }
+  const w = x1 - x0 + 1, h = y1 - y0 + 1;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const k = y * W + x;
+    if (test(k)) { g.fillStyle = colorAt(k); g.fillRect(x - x0, y - y0, 1, 1); }
+  }
+  return { c, x: x0, y: y0, w, h };
+}
+const tierSprites = [];
+for (let i = 0; i < TIER_COUNT; i++) tierSprites.push(makeSprite(k => own[k] === i, k => COLORS[colorGrid[k]]));
+
+// tiny brown trunk (mostly hidden by the lowest tier)
+const trunkSprite = (function () {
+  const c = document.createElement('canvas'); c.width = 4; c.height = 11;
+  const g = c.getContext('2d');
+  g.fillStyle = PALETTE.trunk; g.fillRect(0, 0, 4, 11);
+  g.fillStyle = PALETTE.trunkDark; g.fillRect(3, 0, 1, 11); g.fillRect(1, 3, 1, 2); g.fillRect(0, 8, 1, 2);
+  return { c, x: CX - 2, y: 111, w: 4, h: 11 };
+})();
+
+/* Draw a sprite scaled by s about its bottom-centre (used for bouncy growth) */
+function drawSprite(sp, s) {
+  if (s <= 0.001) return;
+  const ax = CX, ay = sp.y + sp.h;
+  const w = Math.round(sp.w * s), h = Math.round(sp.h * s);
+  if (w < 1 || h < 1) return;
+  ctx.drawImage(sp.c, Math.round(ax + (sp.x - ax) * s), Math.round(ay + (sp.y - ay) * s), w, h);
+}
+
+/* ---- snow pixels: each one falls from above and lands on its spot ---- */
+const snowPx = [];
+(function () {
+  const r = mulberry32(4242);
+  const span = TIMING.snow - TIMING.snowFall - 80;
+  for (let k = 0; k < W * H; k++) if (snowGrid[k]) {
+    const x = k % W, y = (k / W) | 0;
+    // top-to-bottom build-up with a little randomness
+    const delay = clamp(((y - TREE_TOP) / (TREE_BOTTOM - TREE_TOP)) * (span - 160) + r() * 160, 0, span);
+    snowPx.push({ x, y, shade: snowGrid[k] === 2, delay, fh: 14 + Math.floor(r() * 18) });
+  }
+  snowPx.sort((a, b) => a.delay - b.delay);
+})();
+const snowLayer = makeLayer();     // landed snow accumulates here
+
+/* =====================================================================
+   ORNAMENTS
+   ===================================================================== */
+let ornaments = [];     // generated + user-added
+
+(function placeOrnaments() {
+  const rng = mulberry32(TREE_SEED + 7);
+  const okBlock = (x, y, s) => {          // 1px margin of plain foliage around the bauble
+    for (let yy = y - 1; yy <= y + s; yy++) for (let xx = x - 1; xx <= x + s; xx++) {
+      if (xx < 0 || yy < 0 || xx >= W || yy >= H) return false;
+      const k = yy * W + xx;
+      if (own[k] < 0 || snowGrid[k]) return false;
+    }
+    return true;
+  };
+  const cand = { 2: [], 3: [] };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (okBlock(x, y, 2)) cand[2].push([x, y]);
+    if (y > TREE_TOP + 45 && okBlock(x, y, 3)) cand[3].push([x, y]);
+  }
+  const placed = [];
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  for (let n = 0; n < ORNAMENT_COUNT; n++) {
+    const size = (rng() < 0.28 && cand[3].length) ? 3 : 2;
+    const pool = cand[size];
+    let best = null, bestD = -1;
+    for (let t = 0; t < 30; t++) {                    // best-candidate sampling -> even spread
+      const [x, y] = pool[Math.floor(rng() * pool.length)];
+      let dm = Infinity;
+      for (const o of placed) dm = Math.min(dm, dist({ x, y }, o));
+      if (dm > bestD) { bestD = dm; best = { x, y, size }; }
+    }
+    // colour: random, but different from the nearest neighbour
+    let near = null, nd = Infinity;
+    for (const o of placed) { const d = dist(best, o); if (d < nd) { nd = d; near = o; } }
+    let ci; do { ci = Math.floor(rng() * ORNAMENT_COLORS.length); } while (near && ci === near.ci && rng() < 0.9);
+    best.ci = ci;
+    placed.push(best);
+  }
+  // pleasing random reveal order: next one is the farthest of 4 random picks from the previous
+  const left = placed.slice(), order = [];
+  let prev = left.splice(Math.floor(rng() * left.length), 1)[0]; order.push(prev);
+  while (left.length) {
+    let bi = -1, bd = -1;
+    for (let t = 0; t < 4; t++) {
+      const i = Math.floor(rng() * left.length), d = dist(left[i], prev);
+      if (d > bd) { bd = d; bi = i; }
+    }
+    prev = left.splice(bi, 1)[0]; order.push(prev);
+  }
+  order.forEach((o, i) => {
+    const q = order.length > 1 ? i / (order.length - 1) : 0;
+    o.off = easeInOutQuad(q) * (TIMING.ornaments - TIMING.ornPop);   // ms into the ornament phase
+    o.tw = rng() * 6.28; o.twf = 0.35 + rng() * 0.5;
+    o.user = false;
+  });
+  ornaments = order;
+})();
+
+/* =====================================================================
+   SNOWFALL (light, runs the whole time)
+   ===================================================================== */
+const flakes = [];
+function spawnFlake(f, atTop) {
+  const big = Math.random() < SNOWFALL.bigChance;
+  const R = (a) => lerp(a[0], a[1], Math.random());
+  f.size = big ? 2 : 1;
+  f.vy = big ? R(SNOWFALL.vyBig) : R(SNOWFALL.vySmall);
+  f.alpha = big ? 0.8 + Math.random() * 0.15 : 0.4 + Math.random() * 0.35;
+  f.amp = R(SNOWFALL.drift); f.freq = R(SNOWFALL.driftFreq); f.ph = Math.random() * 6.28;
+  f.baseX = Math.random() * W;
+  f.y = atTop ? -2 : Math.random() * H;
+  f.col = Math.random() < 0.65 ? PALETTE.flakeWhite : PALETTE.flakePale;
+  return f;
+}
+for (let i = 0; i < FLAKE_COUNT; i++) flakes.push(spawnFlake({}, false));
+
+/* =====================================================================
+   TIMELINE / PHASES — each phase starts when the previous one ends
+   ===================================================================== */
+const PHASES = [
+  { id: 'grow', dur: TIMING.grow },            // 1. tiers grow upward with a bounce
+  { id: 'snow', dur: TIMING.snow },            // 2. snow settles on the branches
+  { id: 'ornaments', dur: TIMING.ornaments },  // 3. ornaments pop in one by one
+];
+const PH = {};
+(function () { let t = 0; for (const p of PHASES) { p.start = t; t += p.dur; PH[p.id] = p; } })();
+// 4. idle: ornaments twinkle forever (no phase needed, driven by clock)
+
+let seqStart = performance.now();
+let snowIdx = 0;
+
+function resetOrnamentTimes() { for (const o of ornaments) if (!o.user) o.at = seqStart + TIMING.introDelay + PH.ornaments.start + o.off; }
+resetOrnamentTimes();
+
+function replay() {
+  seqStart = performance.now();
+  snowIdx = 0;
+  snowLayer.x.clearRect(0, 0, W, H);
+  ornaments = ornaments.filter(o => !o.user);   // drop click-added ones; snowfall keeps going
+  resetOrnamentTimes();
+}
+document.getElementById('replay').addEventListener('click', replay);
+
+/* Click on the tree -> new ornament with pop */
+canvas.addEventListener('pointerdown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  const ix = Math.floor((e.clientX - r.left) / r.width * W), iy = Math.floor((e.clientY - r.top) / r.height * H);
+  const tl = performance.now() - seqStart - TIMING.introDelay;
+  if (tl < PH.snow.start) return;                       // tree must have grown first
+  let hx = -1, hy = -1, bd = 99;                        // nearest tree pixel within 2px
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+    const x = ix + dx, y = iy + dy;
+    if (x < 0 || y < 0 || x >= W || y >= H || own[y * W + x] < 0) continue;
+    const d = Math.hypot(dx, dy); if (d < bd) { bd = d; hx = x; hy = y; }
+  }
+  if (hx < 0) return;
+  ornaments.push({
+    x: clamp(hx - 1, 0, W - 2), y: clamp(hy - 1, 0, H - 2), size: 2,
+    ci: Math.floor(Math.random() * ORNAMENT_COLORS.length),
+    at: performance.now(), tw: Math.random() * 6.28, twf: 0.35 + Math.random() * 0.5, user: true,
+  });
+});
+
+/* =====================================================================
+   RENDERING
+   ===================================================================== */
+function drawOrnament(o, now) {
+  const age = now - o.at;
+  if (age < 0) return;
+  const col = ORNAMENT_COLORS[o.ci];
+  // pop: scale 1 -> 1.4 -> 1 (easeOutBack up, easeInOutQuad down)
+  let s = 1;
+  if (age < TIMING.ornPop) {
+    const p = age / TIMING.ornPop;
+    s = p < 0.5 ? 1 + 0.4 * easeOutBack(p * 2) : lerp(1.4, 1, easeInOutQuad((p - 0.5) * 2));
+  }
+  const ds = Math.max(1, Math.round(o.size * s));
+  const cx = o.x + o.size / 2, cy = o.y + o.size / 2;
+  const left = Math.round(cx - ds / 2), top = Math.round(cy - ds / 2);
+  const k = 0.5 + 0.5 * Math.sin(now / 1000 * Math.PI * 2 * o.twf + o.tw);   // twinkle 0..1
+
+  ctx.fillStyle = col.base; ctx.fillRect(left, top, ds, ds);
+  if (ds >= 3) { ctx.fillStyle = col.dark; ctx.fillRect(left + ds - 1, top + ds - 1, 1, 1); }
+  ctx.fillStyle = 'rgba(255,255,255,' + (0.2 * k).toFixed(3) + ')';          // brightness pulse
+  ctx.fillRect(left, top, ds, ds);
+  ctx.fillStyle = mix(PALETTE.highlightPale, PALETTE.highlight, k);           // highlight pixel, top-left
+  ctx.fillRect(left, top, 1, 1);
+
+  if (age < TIMING.sparkle) {                                                 // 4-pixel sparkle
+    const q = age / TIMING.sparkle, rr = Math.round(ds / 2 + 1 + q * 2);
+    const mx = Math.round(cx), my = Math.round(cy);
+    ctx.fillStyle = PALETTE.sparkle; ctx.globalAlpha = 1 - q;
+    ctx.fillRect(mx, my - rr, 1, 1); ctx.fillRect(mx, my + rr - 1, 1, 1);
+    ctx.fillRect(mx - rr, my, 1, 1); ctx.fillRect(mx + rr - 1, my, 1, 1);
+    ctx.globalAlpha = 1;
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  const tl = now - seqStart - TIMING.introDelay;             // timeline clock (ms)
+
+  ctx.drawImage(bg.c, 0, 0);
+  for (const s of stars) {                                   // faint twinkling stars
+    ctx.fillStyle = 'rgba(220,230,255,' + (0.25 + 0.45 * (0.5 + 0.5 * Math.sin(now / 1000 * s.f * 6.28 + s.ph))).toFixed(2) + ')';
+    ctx.fillRect(s.x, s.y, 1, 1);
+  }
+
+  /* PHASE 1 — GROW: trunk first, then tiers bottom -> top, each with an easeOutBack bounce */
+  const items = TIER_COUNT + 1, stagger = (TIMING.grow - TIMING.tierPop) / (items - 1);
+  const gp = (j) => clamp((tl - PH.grow.start - j * stagger) / TIMING.tierPop, 0, 1);
+  drawSprite(trunkSprite, easeOutBack(gp(0)));
+  ctx.drawImage(ground.c, 0, 0);
+  for (let i = TIER_COUNT - 1; i >= 0; i--) {                // bottom tier first, upper tiers overlap on top
+    const p = gp(TIER_COUNT - i);
+    drawSprite(tierSprites[i], p >= 1 ? 1 : easeOutBack(p));
+  }
+
+  /* PHASE 2 — SNOW: pixels drop from above and land, building clumps top -> bottom */
+  const ts = tl - PH.snow.start;
+  if (ts >= 0) {
+    while (snowIdx < snowPx.length && snowPx[snowIdx].delay + TIMING.snowFall <= ts) {
+      const p = snowPx[snowIdx++];
+      snowLayer.x.fillStyle = p.shade ? PALETTE.snowShade : PALETTE.snow;
+      snowLayer.x.fillRect(p.x, p.y, 1, 1);
+    }
+  }
+  ctx.drawImage(snowLayer.c, 0, 0);
+  if (ts >= 0) {
+    ctx.fillStyle = PALETTE.snow; ctx.globalAlpha = 0.9;
+    for (let k = snowIdx; k < snowPx.length && snowPx[k].delay <= ts; k++) {
+      const p = snowPx[k], q = clamp((ts - p.delay) / TIMING.snowFall, 0, 1);
+      ctx.fillRect(p.x, Math.round(p.y - p.fh * (1 - q * q)), 1, 1);   // gentle ease-in fall
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* PHASE 3 — ORNAMENTS pop in (+ sparkle); PHASE 4 — idle twinkle happens inside drawOrnament */
+  for (const o of ornaments) drawOrnament(o, now);
+
+  /* SNOWFALL — always on; positions snap to whole pixels */
+  const t = now / 1000;
+  for (const f of flakes) {
+    f.y += f.vy * dt;
+    if (f.y > H + 1) spawnFlake(f, true);
+    const x = Math.round(f.baseX + Math.sin(t * f.freq * 6.28 + f.ph) * f.amp), y = Math.round(f.y);
+    ctx.globalAlpha = f.alpha; ctx.fillStyle = f.col;
+    ctx.fillRect(x, y, f.size, f.size);
+  }
+  ctx.globalAlpha = 1;
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
